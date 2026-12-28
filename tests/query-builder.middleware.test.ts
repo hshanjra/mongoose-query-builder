@@ -148,4 +148,57 @@ describe('Query Builder Middleware', () => {
         expect(response.body.queryOptions.pagination).toEqual({ page: 1, limit: 10 });
         expect(response.body.queryOptions.sort).toBeUndefined();
     });
+
+    it('should handle empty string filter, negative pagination, _nin/_all, and array params safely', async () => {
+        const response = await request(app)
+            .get('/test')
+            .query({
+                name: '',
+                page: '-5',
+                limit: '-10',
+                tags_nin: 'a,b',
+                tags_all: 'x,y',
+                sort: ['price:desc', 'name:asc'],
+            })
+            .expect(200);
+
+        expect(response.body.queryOptions.filters).toEqual({
+            name: '',
+            tags_nin: ['a', 'b'],
+            tags_all: ['x', 'y'],
+        });
+        expect(response.body.queryOptions.pagination).toEqual({ page: 1, limit: 1 });
+        expect(response.body.queryOptions.sort).toEqual([{ field: 'price', order: 'desc' }]);
+    });
+
+    it('should merge routeConfig.defaultFilters with global defaultFilters', async () => {
+        const express = require('express');
+        const { QueryBuilderMiddleware } = require('../src/middlewares/query-builder.middleware');
+        const customApp = express();
+        customApp.use(
+            QueryBuilderMiddleware({
+                defaultFilters: { isDeleted: false },
+                routeConfig: {
+                    '/items': {
+                        defaultFilters: { tenantId: 't1' },
+                        maxLimit: 25,
+                    },
+                },
+            })
+        );
+        customApp.get('/items', (req: Request, res: Response) => {
+            res.json({ queryOptions: req.queryOptions });
+        });
+
+        const response = await request(customApp)
+            .get('/items')
+            .query({ limit: '50' })
+            .expect(200);
+
+        expect(response.body.queryOptions.defaultFilters).toEqual({
+            isDeleted: false,
+            tenantId: 't1',
+        });
+        expect(response.body.queryOptions.pagination.limit).toBe(25);
+    });
 });

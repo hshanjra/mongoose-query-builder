@@ -55,6 +55,11 @@ export interface GraphQueryConfig<T extends Document = Document> {
    * Fields that cannot be queried
    */
   restrictedFields?: string[];
+
+  /**
+   * Return plain JavaScript objects instead of Mongoose Documents for better performance
+   */
+  lean?: boolean;
 }
 
 /**

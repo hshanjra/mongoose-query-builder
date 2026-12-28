@@ -46,6 +46,12 @@ export interface QueryBuilderMiddlewareOptions {
   >;
 }
 
+const getStringParam = (val: unknown): string | undefined => {
+  if (typeof val === "string") return val;
+  if (Array.isArray(val) && typeof val[0] === "string") return val[0];
+  return undefined;
+};
+
 export const QueryBuilderMiddleware = (
   options: QueryBuilderMiddlewareOptions = {}
 ) => {
@@ -55,16 +61,20 @@ export const QueryBuilderMiddleware = (
       const routeConfig = options.routeConfig?.[req.path] || {};
 
       const queryOptions: Request["queryOptions"] = {};
-      const {
-        maxLimit = routeConfig.maxLimit || 100,
-        defaultLimit = routeConfig.defaultLimit || 10,
-        allowedFields = routeConfig.allowedFields,
-        restrictedFields = routeConfig.restrictedFields || [],
-        defaultFilters = {
-          ...options.defaultFilters,
-          ...routeConfig.defaultFilters,
-        },
-      } = options;
+      const maxLimit = routeConfig.maxLimit ?? options.maxLimit ?? 100;
+      const defaultLimit =
+        routeConfig.defaultLimit ?? options.defaultLimit ?? 10;
+      const allowedFields =
+        routeConfig.allowedFields ?? options.allowedFields;
+      const restrictedFields =
+        routeConfig.restrictedFields ?? options.restrictedFields ?? [];
+      const defaultFilters =
+        options.defaultFilters || routeConfig.defaultFilters
+          ? {
+              ...options.defaultFilters,
+              ...routeConfig.defaultFilters,
+            }
+          : undefined;
 
       // Parse filters from query params
       const reservedParams = new Set([
@@ -86,9 +96,14 @@ export const QueryBuilderMiddleware = (
       Object.entries(req.query).forEach(([key, value]) => {
         if (!reservedParams.has(key) && value !== undefined) {
           // Handle array values (e.g., tags_in=tag1,tag2)
-          if (typeof value === "string" && key.endsWith("_in")) {
+          if (
+            typeof value === "string" &&
+            (key.endsWith("_in") ||
+              key.endsWith("_nin") ||
+              key.endsWith("_all"))
+          ) {
             queryOptions.filters![key] = value.split(",");
-          } else if (typeof value === "string") {
+          } else if (typeof value === "string" && value.trim() !== "") {
             // Convert numeric strings to numbers
             const numValue = Number(value);
             queryOptions.filters![key] = !isNaN(numValue) ? numValue : value;
@@ -99,13 +114,13 @@ export const QueryBuilderMiddleware = (
       });
 
       // Apply default filters if provided
-      if (defaultFilters) {
+      if (defaultFilters && Object.keys(defaultFilters).length > 0) {
         queryOptions.defaultFilters = defaultFilters;
       }
 
       // Handle field selection
-      if (req.query.select || req.query.fields) {
-        const selectFields = (req.query.select || req.query.fields) as string;
+      const selectFields = getStringParam(req.query.select ?? req.query.fields);
+      if (selectFields) {
         const fields = selectFields.split(",").map((field) => field.trim());
 
         if (allowedFields) {
@@ -118,8 +133,8 @@ export const QueryBuilderMiddleware = (
       }
 
       // Handle expansion/population
-      if (req.query.expand) {
-        const expandStr = req.query.expand as string;
+      const expandStr = getStringParam(req.query.expand);
+      if (expandStr) {
         const expands: Array<{ path: string; select?: string[] }> = [];
         let currentPath = "";
         let buffer = "";
@@ -149,8 +164,17 @@ export const QueryBuilderMiddleware = (
           }
         }
 
-        // Handle last item
-        if (buffer.trim()) {
+        // Handle last item (including unclosed parenthesis)
+        if (inParentheses && currentPath) {
+          const select = buffer
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          expands.push({
+            path: currentPath,
+            ...(select.length > 0 ? { select } : {}),
+          });
+        } else if (buffer.trim()) {
           expands.push({ path: buffer.trim() });
         }
 
@@ -158,8 +182,8 @@ export const QueryBuilderMiddleware = (
       }
 
       // Handle sorting
-      if (req.query.sort) {
-        const sortParam = req.query.sort as string;
+      const sortParam = getStringParam(req.query.sort);
+      if (sortParam) {
         const validOrders = new Set(["asc", "desc"]);
 
         try {
@@ -202,10 +226,12 @@ export const QueryBuilderMiddleware = (
       }
 
       // Handle pagination
-      const page = parseInt(req.query.page as string) || 1;
-      const limit = Math.min(
-        parseInt(req.query.limit as string) || defaultLimit,
-        maxLimit
+      const parsedPage = parseInt(getStringParam(req.query.page) || "", 10);
+      const page = Math.max(1, isNaN(parsedPage) ? 1 : parsedPage);
+      const parsedLimit = parseInt(getStringParam(req.query.limit) || "", 10);
+      const limit = Math.max(
+        1,
+        Math.min(isNaN(parsedLimit) ? defaultLimit : parsedLimit, maxLimit)
       );
 
       queryOptions.pagination = {
@@ -214,18 +240,22 @@ export const QueryBuilderMiddleware = (
       };
 
       // Handle cursor-based pagination
-      if (req.query.cursor) {
-        queryOptions.pagination.cursor = req.query.cursor as string;
+      const cursorParam = getStringParam(req.query.cursor);
+      if (cursorParam) {
+        queryOptions.pagination.cursor = cursorParam;
       }
 
       // Handle full-text search
-      if (req.query.search) {
+      const searchParam = getStringParam(req.query.search);
+      if (searchParam) {
+        const searchLanguage = getStringParam(req.query.searchLanguage);
+        const searchScore = getStringParam(req.query.searchScore);
         queryOptions.fullTextSearch = {
-          searchText: req.query.search as string,
-          ...(req.query.searchLanguage && {
-            language: req.query.searchLanguage as string,
+          searchText: searchParam,
+          ...(searchLanguage && {
+            language: searchLanguage,
           }),
-          sortByScore: req.query.searchScore === "true",
+          sortByScore: searchScore === "true",
         };
       }
 

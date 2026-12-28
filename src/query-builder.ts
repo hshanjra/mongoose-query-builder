@@ -61,21 +61,33 @@ export class QueryBuilder {
     // Build the normalized options
     const options = this.normalizeOptions(queryConfig);
 
-    // Build and execute the query
-    const query = this.buildQuery(model, options);
-    const data = (await query.exec()) as unknown as T[];
+    // Build combined filter query once for both data and count queries
+    const filterQuery = this.buildCombinedFilterQuery<T>(options);
 
-    // Calculate total count for pagination
+    // Build and execute the query (and count in parallel if paginated)
+    const query = this.buildQuery(model, options, filterQuery);
+
+    let data: T[];
     let totalCount = 0;
+
     if (options.pagination) {
-      const countQuery = this.buildCountQuery(model, options);
-      totalCount = await countQuery.countDocuments();
+      const countPromise =
+        Object.keys(filterQuery).length === 0 && !options.fullTextSearch
+          ? model.estimatedDocumentCount()
+          : this.buildCountQuery(model, options, filterQuery).countDocuments();
+
+      [data, totalCount] = await Promise.all([
+        query.exec() as unknown as Promise<T[]>,
+        countPromise,
+      ]);
     } else {
+      data = (await query.exec()) as unknown as T[];
       totalCount = data.length;
     }
 
     // Calculate pagination metadata
-    const { page = 1, limit = 10 } = options.pagination || {};
+    const page = Math.max(1, options.pagination?.page || 1);
+    const limit = Math.max(1, options.pagination?.limit || 10);
     const totalPages = Math.ceil(totalCount / limit);
 
     // Calculate execution time
@@ -126,9 +138,12 @@ export class QueryBuilder {
     // Normalize pagination
     if (options.pagination) {
       normalized.pagination = {
-        page: options.pagination.page || 1,
-        limit: options.pagination.limit || 10,
-        offset: options.pagination.offset,
+        page: Math.max(1, options.pagination.page || 1),
+        limit: Math.max(1, options.pagination.limit || 10),
+        offset:
+          options.pagination.offset !== undefined
+            ? Math.max(0, options.pagination.offset)
+            : undefined,
         cursor: options.pagination.cursor,
       };
     }
@@ -147,17 +162,109 @@ export class QueryBuilder {
     normalized.defaultFilters = options.defaultFilters;
     normalized.restrictedFields = options.restrictedFields;
     normalized.fullTextSearch = options.fullTextSearch;
+    normalized.lean = options.lean;
+
+    // Enforce restrictedFields across filters, selectFields, sorting, and populate
+    if (normalized.restrictedFields && normalized.restrictedFields.length > 0) {
+      this.stripRestrictedFields(normalized, normalized.restrictedFields);
+    }
 
     return normalized;
+  }
+
+  private stripRestrictedFields(
+    options: QueryOptions,
+    restrictedFields: string[]
+  ): void {
+    const restrictedSet = new Set(restrictedFields);
+
+    if (options.filters) {
+      const sanitizedFilters: Record<string, any> = {};
+      for (const [key, value] of Object.entries(options.filters)) {
+        const { field } = this.splitFilterKey(key);
+        if (!this.isRestrictedField(field, restrictedSet)) {
+          sanitizedFilters[key] = value;
+        }
+      }
+      options.filters = sanitizedFilters;
+    }
+
+    if (options.selectFields) {
+      options.selectFields = options.selectFields.filter((field) => {
+        const cleanField = field.replace(/^[-+]/, "");
+        return !this.isRestrictedField(cleanField, restrictedSet);
+      });
+    }
+
+    if (options.sorting) {
+      options.sorting = options.sorting.filter(
+        (item) => !this.isRestrictedField(item.field, restrictedSet)
+      );
+    }
+
+    if (options.populate) {
+      options.populate = options.populate
+        .filter((item) => !this.isRestrictedField(item.path, restrictedSet))
+        .map((item) => {
+          if (!item.select) return item;
+          return {
+            ...item,
+            select: item.select.filter((field) => {
+              const cleanField = field.replace(/^[-+]/, "");
+              return (
+                !this.isRestrictedField(cleanField, restrictedSet) &&
+                !this.isRestrictedField(
+                  `${item.path}.${cleanField}`,
+                  restrictedSet
+                )
+              );
+            }),
+          };
+        });
+    }
+  }
+
+  private isRestrictedField(
+    fieldPath: string,
+    restrictedSet: Set<string>
+  ): boolean {
+    if (restrictedSet.has(fieldPath)) return true;
+    for (const restricted of restrictedSet) {
+      if (
+        fieldPath.startsWith(`${restricted}.`) ||
+        fieldPath.endsWith(`.${restricted}`)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private splitFilterKey(key: string): {
+    field: string;
+    operator: string | null;
+  } {
+    const lastUnderscore = key.lastIndexOf("_");
+    if (lastUnderscore > 0) {
+      const field = key.slice(0, lastUnderscore);
+      const operator = key.slice(lastUnderscore + 1);
+      if (
+        operator === "between" ||
+        this.mapOperatorToMongoOperator(operator) !== null
+      ) {
+        return { field, operator };
+      }
+    }
+    return { field: key, operator: null };
   }
 
   private parseFilters(filters: Record<string, any>): Record<string, any> {
     const parsed: Record<string, any> = {};
 
     for (const [key, value] of Object.entries(filters)) {
-      if (key.includes("_")) {
-        const [field, operator] = key.split("_");
+      const { field, operator } = this.splitFilterKey(key);
 
+      if (operator) {
         switch (operator) {
           case "in":
           case "nin":
@@ -171,14 +278,23 @@ export class QueryBuilder {
           case "gte":
           case "lt":
           case "lte":
-            parsed[key] = !isNaN(Number(value)) ? Number(value) : value;
+            parsed[key] =
+              typeof value === "string" &&
+              value.trim() !== "" &&
+              !isNaN(Number(value))
+                ? Number(value)
+                : value;
             break;
           case "between":
             if (typeof value === "string") {
-              const [min, max] = value.split(",").map(Number);
-              if (!isNaN(min) && !isNaN(max)) {
-                parsed[`${field}_gte`] = min;
-                parsed[`${field}_lte`] = max;
+              const parts = value.split(",").map((v) => v.trim());
+              if (parts.length === 2 && parts[0] !== "" && parts[1] !== "") {
+                const min = Number(parts[0]);
+                const max = Number(parts[1]);
+                if (!isNaN(min) && !isNaN(max)) {
+                  parsed[`${field}_gte`] = min;
+                  parsed[`${field}_lte`] = max;
+                }
               }
             }
             break;
@@ -240,8 +356,8 @@ export class QueryBuilder {
 
     if (typeof select === "object" && select !== null) {
       return Object.entries(select)
-        .filter(([_, value]) => value === 1)
-        .map(([field]) => field);
+        .filter(([_, value]) => value === 1 || value === 0)
+        .map(([field, value]) => (value === 0 ? `-${field}` : field));
     }
 
     return [];
@@ -275,38 +391,66 @@ export class QueryBuilder {
 
   private buildQuery<T extends Document>(
     model: Model<T>,
-    options: QueryOptions
+    options: QueryOptions,
+    filterQuery: FilterQuery<T>
   ): Query<T[], T> {
     let query = model.find() as Query<T[], T>;
 
-    // Apply filters first
-    query = this.applyFilters(model, query, options);
-
-    // Apply full-text search if specified
-    if (options.fullTextSearch) {
-      query = this.applyFullTextSearch(query, options.fullTextSearch);
+    // Apply precomputed filters
+    if (Object.keys(filterQuery).length > 0) {
+      query = query.find(filterQuery);
     }
 
-    // Apply sorting
+    // Apply full-text search filter & score projection if specified
+    if (options.fullTextSearch) {
+      query = this.applyFullTextSearch(query, options.fullTextSearch, false);
+    }
+
+    // Apply sorting (preserving textScore metadata when sortByScore is enabled)
     if (options.sorting && options.sorting.length > 0) {
-      const sortOptions: Record<string, 1 | -1> = {};
+      const sortOptions: Record<string, any> = {};
+      if (
+        options.fullTextSearch?.sortByScore &&
+        !options.sorting.some((s) => s.field === "score")
+      ) {
+        sortOptions.score = { $meta: "textScore" };
+      }
       for (const { field, order } of options.sorting) {
-        sortOptions[field] = order === "asc" ? 1 : -1;
+        if (field === "score" && options.fullTextSearch?.sortByScore) {
+          sortOptions.score = { $meta: "textScore" };
+        } else {
+          sortOptions[field] = order === "asc" ? 1 : -1;
+        }
       }
       query = query.sort(sortOptions);
+    } else if (options.fullTextSearch?.sortByScore) {
+      query = query.sort(sortByTextScore());
     }
 
-    // Apply field selection
+    // Apply field selection (supports inclusion, -_id, and exclusion-only projections)
     if (options.selectFields && options.selectFields.length > 0) {
-      const projection: Record<string, 1> = {};
-      options.selectFields.forEach((field) => {
-        if (field === "-_id") {
-          delete projection._id;
-        } else if (!field.startsWith("-")) {
-          projection[field] = 1;
+      const hasInclusion = options.selectFields.some(
+        (field) => !field.startsWith("-")
+      );
+      const projection: Record<string, 1 | 0> = {};
+
+      if (hasInclusion) {
+        for (const field of options.selectFields) {
+          if (field === "-_id") {
+            projection._id = 0;
+          } else if (!field.startsWith("-")) {
+            projection[field] = 1;
+          }
         }
-      });
-      query = query.select(projection);
+      } else {
+        for (const field of options.selectFields) {
+          projection[field.slice(1)] = 0;
+        }
+      }
+
+      if (Object.keys(projection).length > 0) {
+        query = query.select(projection);
+      }
     }
 
     // Apply population/expansion
@@ -314,17 +458,24 @@ export class QueryBuilder {
     if (populateOpts && populateOpts.length > 0) {
       populateOpts.forEach((opt) => {
         if (opt.select && opt.select.length > 0) {
-          // Only use inclusion projection for populated fields
-          const projection: Record<string, 1> = {};
-          opt.select.forEach((field) => {
-            if (!field.startsWith("-")) {
-              projection[field] = 1;
-            }
-          });
+          const hasInclusion = opt.select.some((f) => !f.startsWith("-"));
+          const projection: Record<string, 1 | 0> = {};
 
-          // Add _id by default unless explicitly excluded
-          if (!opt.select.includes("-_id")) {
-            projection._id = 1;
+          if (hasInclusion) {
+            opt.select.forEach((field) => {
+              if (!field.startsWith("-")) {
+                projection[field] = 1;
+              }
+            });
+            if (opt.select.includes("-_id")) {
+              projection._id = 0;
+            } else {
+              projection._id = 1;
+            }
+          } else {
+            opt.select.forEach((field) => {
+              projection[field.slice(1)] = 0;
+            });
           }
 
           query = query.populate({
@@ -339,8 +490,18 @@ export class QueryBuilder {
 
     // Apply pagination last
     if (options.pagination) {
-      const { page = 1, limit = 10 } = options.pagination;
-      query = query.skip((page - 1) * limit).limit(limit);
+      const page = Math.max(1, options.pagination.page || 1);
+      const limit = Math.max(1, options.pagination.limit || 10);
+      const skip =
+        options.pagination.offset !== undefined
+          ? Math.max(0, options.pagination.offset)
+          : (page - 1) * limit;
+      query = query.skip(skip).limit(limit);
+    }
+
+    // Return plain JS objects when lean is enabled
+    if (options.lean) {
+      query = query.lean() as unknown as Query<T[], T>;
     }
 
     return query;
@@ -348,54 +509,45 @@ export class QueryBuilder {
 
   private buildCountQuery<T extends Document>(
     model: Model<T>,
-    options: QueryOptions
+    options: QueryOptions,
+    filterQuery: FilterQuery<T>
   ): Query<number, T> {
     let query = model.find() as Query<T[], T>;
 
-    // Apply filters
-    query = this.applyFilters(model, query, options);
+    if (Object.keys(filterQuery).length > 0) {
+      query = query.find(filterQuery);
+    }
 
-    // Apply full-text search if specified
+    // Apply full-text search filter only (no projection or sort needed for count)
     if (options.fullTextSearch) {
-      query = this.applyFullTextSearch(query, options.fullTextSearch);
+      query = this.applyFullTextSearch(query, options.fullTextSearch, false, false);
     }
 
     return query as unknown as Query<number, T>;
   }
 
-  private applyFilters<T extends Document>(
-    model: Model<T>,
-    query: Query<T[], T>,
+  private buildCombinedFilterQuery<T extends Document>(
     options: QueryOptions
-  ): Query<T[], T> {
-    // Start with empty filter query
+  ): FilterQuery<T> {
     let filterQuery: FilterQuery<T> = {};
 
-    // Apply default filters if they exist
     if (options.defaultFilters) {
-      const defaultFilterQuery = this.buildFilterQuery(options.defaultFilters);
-      filterQuery = { ...defaultFilterQuery };
+      filterQuery = { ...this.buildFilterQuery(options.defaultFilters) };
     }
 
-    // Apply user-specified filters if they exist
     if (options.filters) {
       const userFilterQuery = this.buildFilterQuery(options.filters);
-
-      // Merge default filters with user filters
       filterQuery = this.mergeFilterQueries(filterQuery, userFilterQuery);
     }
 
-    // Apply combined filters if not empty
-    if (Object.keys(filterQuery).length > 0) {
-      return query.find(filterQuery);
-    }
-
-    return query;
+    return filterQuery;
   }
 
   private applyFullTextSearch<T extends Document>(
     query: Query<T[], T>,
-    fullTextSearch: NonNullable<QueryOptions["fullTextSearch"]>
+    fullTextSearch: NonNullable<QueryOptions["fullTextSearch"]>,
+    applySort: boolean = true,
+    applyScoreProjection: boolean = true
   ): Query<T[], T> {
     const {
       searchText,
@@ -416,8 +568,10 @@ export class QueryBuilder {
     query = query.find(textSearchQuery);
 
     // Include text score in projection if sortByScore is true
-    if (sortByScore) {
+    if (sortByScore && applyScoreProjection) {
       query = query.select(includeTextScore());
+    }
+    if (sortByScore && applySort) {
       query = query.sort(sortByTextScore());
     }
 
@@ -435,12 +589,22 @@ export class QueryBuilder {
     for (const [field, condition] of Object.entries(userFilters)) {
       // If this field already has a condition from default filters
       if (field in mergedQuery) {
-        // If either condition is a simple value (not an object with operators)
         if (
+          (field === "$and" || field === "$or") &&
+          Array.isArray(mergedQuery[field]) &&
+          Array.isArray(condition)
+        ) {
+          (mergedQuery as Record<string, any>)[field] = [
+            ...(mergedQuery[field] as any[]),
+            ...condition,
+          ];
+        } else if (
           typeof mergedQuery[field] !== "object" ||
           mergedQuery[field] === null ||
           typeof condition !== "object" ||
-          condition === null
+          condition === null ||
+          mergedQuery[field] instanceof Date ||
+          condition instanceof Date
         ) {
           // Use $and to combine the conditions
           if (!mergedQuery.$and) {
@@ -479,10 +643,9 @@ export class QueryBuilder {
     const query: FilterQuery<any> = {};
 
     for (const [key, value] of Object.entries(filters)) {
-      // Check if the key follows the pattern fieldName_operator
-      if (key.includes("_")) {
-        const [fieldName, operator] = key.split("_");
+      const { field: fieldName, operator } = this.splitFilterKey(key);
 
+      if (operator) {
         // Map the operator to MongoDB operator
         const mongoOperator = this.mapOperatorToMongoOperator(operator);
 
@@ -496,9 +659,9 @@ export class QueryBuilder {
               {}) as FilterQuery<any>[string];
             const fieldQuery = query[fieldName] as Record<string, any>;
 
-            // Handle arrays for operators like $in, $nin
+            // Handle arrays for operators like $in, $nin, $all
             if (
-              ["$in", "$nin"].includes(mongoOperator) &&
+              ["$in", "$nin", "$all"].includes(mongoOperator) &&
               !Array.isArray(value)
             ) {
               fieldQuery[mongoOperator] =

@@ -8,6 +8,8 @@ const userSchema = new mongoose.Schema<UserDocument>({
   age: Number,
   email: String,
   isActive: Boolean,
+  user_id: String,
+  created_at: Date,
 });
 
 describe("QueryBuilder", () => {
@@ -187,6 +189,115 @@ describe("QueryBuilder", () => {
       expect(metadata.currentPage).toBe(1);
       expect(metadata.hasNextPage).toBe(false);
       expect(metadata.executionTimeMs).toBeDefined();
+    });
+  });
+
+  describe("bug fixes and performance options", () => {
+    beforeEach(async () => {
+      await User.create([
+        {
+          name: "John",
+          age: 25,
+          email: "john@test.com",
+          isActive: true,
+          user_id: "u_1",
+          created_at: new Date("2024-01-01"),
+        },
+        {
+          name: "Jane",
+          age: 30,
+          email: "jane@test.com",
+          isActive: true,
+          user_id: "u_2",
+          created_at: new Date("2024-02-01"),
+        },
+        {
+          name: "Bob",
+          age: 20,
+          email: "bob@test.com",
+          isActive: false,
+          user_id: "u_3",
+          created_at: new Date("2024-03-01"),
+        },
+      ]);
+    });
+
+    it("should support underscore field names with and without operators", async () => {
+      const queryBuilder = new QueryBuilder();
+
+      const eqRes = await queryBuilder.graph<UserDocument>({
+        entity: "User",
+        filters: { user_id: "u_2" },
+      });
+      expect(eqRes.data).toHaveLength(1);
+      expect(eqRes.data[0].name).toBe("Jane");
+
+      const rangeRes = await queryBuilder.graph<UserDocument>({
+        entity: "User",
+        filters: { created_at_gte: new Date("2024-02-01") },
+      });
+      expect(rangeRes.data).toHaveLength(2);
+    });
+
+    it("should enforce restrictedFields across filters, fields, and sort", async () => {
+      const queryBuilder = new QueryBuilder();
+      const { data, metadata } = await queryBuilder.graph<UserDocument>({
+        entity: "User",
+        fields: ["name", "email"],
+        filters: { email: "john@test.com", isActive: true },
+        sort: "email:asc",
+        restrictedFields: ["email"],
+      });
+
+      expect(data).toHaveLength(2);
+      expect(metadata.query?.fields).toEqual(["name"]);
+      expect(metadata.query?.filters).toEqual({ isActive: true });
+      expect(metadata.query?.sort).toEqual({});
+      expect(data[0].email).toBeUndefined();
+    });
+
+    it("should support exclusion projections and -_id", async () => {
+      const queryBuilder = new QueryBuilder();
+
+      const exclRes = await queryBuilder.graph<UserDocument>({
+        entity: "User",
+        fields: ["-email"],
+        lean: true,
+      });
+      expect(exclRes.data[0]).toHaveProperty("name");
+      expect(exclRes.data[0]).not.toHaveProperty("email");
+
+      const noIdRes = await queryBuilder.graph<UserDocument>({
+        entity: "User",
+        fields: ["name", "-_id"],
+        lean: true,
+      });
+      expect(noIdRes.data[0]).toHaveProperty("name");
+      expect(noIdRes.data[0]).not.toHaveProperty("_id");
+    });
+
+    it("should return plain objects when lean is true", async () => {
+      const queryBuilder = new QueryBuilder();
+      const { data } = await queryBuilder.graph<UserDocument>({
+        entity: "User",
+        lean: true,
+      });
+      expect(data).toHaveLength(3);
+      expect(typeof (data[0] as any).save).toBe("undefined");
+      expect(Object.prototype.hasOwnProperty.call(data[0], "name")).toBe(true);
+    });
+
+    it("should support offset pagination and clamp negative page/limit", async () => {
+      const queryBuilder = new QueryBuilder();
+      const res = await queryBuilder.graph<UserDocument>({
+        entity: "User",
+        sort: "age:asc",
+        pagination: { page: -2, limit: 1, offset: 1 },
+      });
+      expect(res.data).toHaveLength(1);
+      expect(res.data[0].age).toBe(25);
+      expect(res.metadata.currentPage).toBe(1);
+      expect(res.metadata.totalCount).toBe(3);
     });
   });
 });

@@ -90,6 +90,11 @@ export interface QueryOptions {
   fullTextSearch?: FullTextSearchOptions;
 
   /**
+   * Return plain JavaScript objects instead of Mongoose Documents
+   */
+  lean?: boolean;
+
+  /**
    * Additional query modifiers to be applied
    */
   modifiers?: {

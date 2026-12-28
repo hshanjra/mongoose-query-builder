@@ -7,6 +7,8 @@ export interface UserDocument extends Document {
   age: number;
   isActive: boolean;
   posts: PostDocument[];
+  user_id?: string;
+  created_at?: Date;
 }
 
 // Post document interface for tests
